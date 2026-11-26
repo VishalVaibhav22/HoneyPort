@@ -57,10 +57,10 @@ python -m honeyport
 
 Default decoys are configured in `honeyport/config.py`:
 
-| Port | Simulated label |
-| --- | --- |
-| 2222 | SSH-like decoy |
-| 8080 | Web-like decoy |
+| Port  | Simulated label     |
+| ----- | ------------------- |
+| 2222  | SSH-like decoy      |
+| 8080  | Web-like decoy      |
 | 13306 | Database-like decoy |
 
 Press `Ctrl+C` to stop the listeners and create the final report. If a port is already in use, HoneyPort prints which port could not be opened.
@@ -142,4 +142,4 @@ Repository setup and initial project upload completed.
 
 ## Project Status
 
-Current status: Ready for Testing
+Current status: Ready for Testing (Security Review Pending)
