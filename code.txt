@@ -1,0 +1,838 @@
+================================================================================
+.gitignore
+================================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+venv/
+env/
+.venv/
+ENV/
+build/
+dist/
+*.egg-info/
+
+/data/*
+!/data/.gitkeep
+/reports/*
+!/reports/.gitkeep
+
+================================================================================
+data/.gitkeep
+================================================================================
+
+
+================================================================================
+honeyport/__init__.py
+================================================================================
+"""HoneyPort local educational honeypot."""
+
+__version__ = "1.0.0"
+
+================================================================================
+honeyport/__main__.py
+================================================================================
+import sys
+import threading
+import time
+from typing import List
+
+from honeyport.config import DECOY_SERVICES, HOST
+from honeyport.listener import DecoyListener, ListenerStartupError
+from honeyport.models import ConnectionEvent
+from honeyport.reporter import generate_report
+from honeyport.storage import append_event
+
+
+def main() -> int:
+    events: List[ConnectionEvent] = []
+    events_lock = threading.Lock()
+    listeners = []
+    exit_code = 0
+
+    def record_event(event: ConnectionEvent) -> None:
+        with events_lock:
+            events.append(event)
+
+        try:
+            append_event(event)
+        except OSError as error:
+            print("Could not save connection event: {}".format(error), file=sys.stderr)
+
+        print(
+            "[{}] {}:{} connected to {} ({})".format(
+                event.timestamp,
+                event.source_ip,
+                event.source_port,
+                event.destination_port,
+                event.service_name,
+            ),
+            flush=True,
+        )
+
+    print("HoneyPort - Local Educational Honeypot")
+    print("Listening only on {}".format(HOST))
+    print("Decoy services:")
+    for port, service_name in DECOY_SERVICES.items():
+        print("  {}: {}".format(port, service_name))
+
+    try:
+        for port, service_name in DECOY_SERVICES.items():
+            listener = DecoyListener(port, service_name, record_event)
+            listener.start()
+            listeners.append(listener)
+
+        print("All listeners are running. Press Ctrl+C to stop.")
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        print("\nStopping HoneyPort...")
+    except ListenerStartupError as error:
+        print(str(error), file=sys.stderr)
+        exit_code = 1
+    finally:
+        for listener in listeners:
+            listener.stop()
+
+        try:
+            generate_report(events)
+            print("Report saved to reports/latest_report.json")
+        except (OSError, ValueError) as error:
+            print("Could not generate security report: {}".format(error), file=sys.stderr)
+            return 1
+
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+================================================================================
+honeyport/analyzer.py
+================================================================================
+from collections import defaultdict
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from typing import Dict, List
+
+from honeyport.config import (
+    ANALYSIS_WINDOW_SECONDS,
+    MULTIPLE_PORT_THRESHOLD,
+    REPEATED_CONNECTION_THRESHOLD,
+)
+from honeyport.models import ConnectionEvent
+
+
+MULTIPLE_PORT_DESCRIPTION = (
+    "The same source accessed multiple decoy services within a short period. "
+    "This may resemble port-scanning behaviour."
+)
+REPEATED_CONNECTIONS_DESCRIPTION = (
+    "The same source generated repeated connection attempts within a short period."
+)
+
+
+@dataclass(frozen=True)
+class Alert:
+    alert_type: str
+    description: str
+    source_ip: str
+
+    def to_dict(self) -> Dict[str, str]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class AnalysisResult:
+    status: str
+    alerts: List[Alert]
+
+
+def _event_time(event: ConnectionEvent) -> datetime:
+    timestamp = datetime.fromisoformat(event.timestamp)
+    if timestamp.utcoffset() is None:
+        raise ValueError("Connection event timestamps must include a timezone")
+    return timestamp
+
+
+def analyze_events(events: List[ConnectionEvent]) -> AnalysisResult:
+    if not events:
+        return AnalysisResult(status="NO DATA", alerts=[])
+
+    events_by_source = defaultdict(list)
+    for event in events:
+        events_by_source[event.source_ip].append((_event_time(event), event))
+
+    alerts = []
+    window = timedelta(seconds=ANALYSIS_WINDOW_SECONDS)
+
+    for source_ip in sorted(events_by_source):
+        source_events = sorted(events_by_source[source_ip], key=lambda item: item[0])
+        start = 0
+        found_multiple_ports = False
+        found_repeated_connections = False
+
+        for end, (event_time, _) in enumerate(source_events):
+            while event_time - source_events[start][0] > window:
+                start += 1
+
+            events_in_window = source_events[start : end + 1]
+            if (
+                not found_multiple_ports
+                and len({item[1].destination_port for item in events_in_window})
+                >= MULTIPLE_PORT_THRESHOLD
+            ):
+                found_multiple_ports = True
+            if (
+                not found_repeated_connections
+                and len(events_in_window) >= REPEATED_CONNECTION_THRESHOLD
+            ):
+                found_repeated_connections = True
+
+        if found_multiple_ports:
+            alerts.append(
+                Alert(
+                    alert_type="MULTIPLE_PORT_ACCESS",
+                    description=MULTIPLE_PORT_DESCRIPTION,
+                    source_ip=source_ip,
+                )
+            )
+        if found_repeated_connections:
+            alerts.append(
+                Alert(
+                    alert_type="REPEATED_CONNECTIONS",
+                    description=REPEATED_CONNECTIONS_DESCRIPTION,
+                    source_ip=source_ip,
+                )
+            )
+
+    status = "WARNING" if alerts else "NORMAL"
+    return AnalysisResult(status=status, alerts=alerts)
+
+================================================================================
+honeyport/config.py
+================================================================================
+from pathlib import Path
+
+
+HOST = "127.0.0.1"
+DECOY_SERVICES = {
+    2222: "SSH-like decoy",
+    8080: "Web-like decoy",
+    3306: "Database-like decoy",
+}
+
+ANALYSIS_WINDOW_SECONDS = 60
+MULTIPLE_PORT_THRESHOLD = 3
+REPEATED_CONNECTION_THRESHOLD = 5
+SOCKET_TIMEOUT_SECONDS = 0.5
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DATA_DIR = PROJECT_ROOT / "data"
+REPORTS_DIR = PROJECT_ROOT / "reports"
+EVENTS_FILE = DATA_DIR / "events.jsonl"
+LATEST_REPORT_FILE = REPORTS_DIR / "latest_report.json"
+
+================================================================================
+honeyport/listener.py
+================================================================================
+import socket
+import sys
+import threading
+from typing import Callable, Optional
+
+from honeyport.config import HOST, SOCKET_TIMEOUT_SECONDS
+from honeyport.models import ConnectionEvent
+
+
+class ListenerStartupError(Exception):
+    def __init__(self, port: int, reason: OSError) -> None:
+        self.port = port
+        self.reason = reason
+        super().__init__("Could not start listener on port {}: {}".format(port, reason))
+
+
+class DecoyListener:
+    def __init__(
+        self,
+        port: int,
+        service_name: str,
+        event_handler: Callable[[ConnectionEvent], None],
+    ) -> None:
+        self.port = port
+        self.service_name = service_name
+        self.event_handler = event_handler
+        self._stop_event = threading.Event()
+        self._server_socket: Optional[socket.socket] = None
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            server_socket.bind((HOST, self.port))
+            server_socket.listen()
+            server_socket.settimeout(SOCKET_TIMEOUT_SECONDS)
+        except OSError as error:
+            server_socket.close()
+            raise ListenerStartupError(self.port, error)
+
+        self._server_socket = server_socket
+        self._thread = threading.Thread(
+            target=self._serve,
+            name="honeyport-{}".format(self.port),
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join()
+        if self._server_socket is not None:
+            self._server_socket.close()
+            self._server_socket = None
+
+    def _serve(self) -> None:
+        server_socket = self._server_socket
+        if server_socket is None:
+            return
+
+        while not self._stop_event.is_set():
+            try:
+                client_socket, _ = server_socket.accept()
+            except socket.timeout:
+                continue
+            except OSError as error:
+                if not self._stop_event.is_set():
+                    print(
+                        "Listener on port {} stopped unexpectedly: {}".format(
+                            self.port, error
+                        ),
+                        file=sys.stderr,
+                    )
+                break
+
+            with client_socket:
+                try:
+                    source_ip, source_port = client_socket.getpeername()
+                    _, destination_port = client_socket.getsockname()
+                    event = ConnectionEvent(
+                        source_ip=source_ip,
+                        source_port=source_port,
+                        destination_port=destination_port,
+                        service_name=self.service_name,
+                    )
+                    self.event_handler(event)
+                except OSError as error:
+                    print(
+                        "Could not record connection on port {}: {}".format(
+                            self.port, error
+                        ),
+                        file=sys.stderr,
+                    )
+
+================================================================================
+honeyport/models.py
+================================================================================
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+from typing import Dict
+
+
+def utc_timestamp() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@dataclass(frozen=True)
+class ConnectionEvent:
+    source_ip: str
+    source_port: int
+    destination_port: int
+    service_name: str
+    timestamp: str = field(default_factory=utc_timestamp)
+
+    def to_dict(self) -> Dict[str, object]:
+        return asdict(self)
+
+================================================================================
+honeyport/reporter.py
+================================================================================
+import json
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, TypedDict, Union
+
+from honeyport.analyzer import analyze_events
+from honeyport.config import LATEST_REPORT_FILE
+from honeyport.models import ConnectionEvent
+
+
+class AlertRecord(TypedDict):
+    alert_type: str
+    description: str
+    source_ip: str
+
+
+class SecurityReport(TypedDict):
+    generated_at: str
+    status: str
+    total_connections: int
+    unique_source_ips: int
+    connections_by_destination_port: Dict[str, int]
+    connections_by_service: Dict[str, int]
+    alerts: List[AlertRecord]
+
+
+def generate_report(
+    events: List[ConnectionEvent],
+    report_path: Union[str, Path] = LATEST_REPORT_FILE,
+) -> SecurityReport:
+    analysis = analyze_events(events)
+    port_counts = Counter(event.destination_port for event in events)
+    service_counts = Counter(event.service_name for event in events)
+    report = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "status": analysis.status,
+        "total_connections": len(events),
+        "unique_source_ips": len({event.source_ip for event in events}),
+        "connections_by_destination_port": {
+            str(port): port_counts[port] for port in sorted(port_counts)
+        },
+        "connections_by_service": {
+            service: service_counts[service] for service in sorted(service_counts)
+        },
+        "alerts": [alert.to_dict() for alert in analysis.alerts],
+    }
+
+    print_report(report)
+
+    path = Path(report_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as report_file:
+        json.dump(report, report_file, indent=2, sort_keys=True)
+        report_file.write("\n")
+
+    return report
+
+
+def print_report(report: SecurityReport) -> None:
+    print("\nHoneyPort Security Report")
+    print("=========================")
+    print("Overall status: {}".format(report["status"]))
+    print("Total connections: {}".format(report["total_connections"]))
+    print("Unique source IP addresses: {}".format(report["unique_source_ips"]))
+
+    print("Connections by destination port:")
+    port_counts = report["connections_by_destination_port"]
+    if port_counts:
+        for port, count in port_counts.items():
+            print("  {}: {}".format(port, count))
+    else:
+        print("  None")
+
+    print("Connections by decoy service:")
+    service_counts = report["connections_by_service"]
+    if service_counts:
+        for service, count in service_counts.items():
+            print("  {}: {}".format(service, count))
+    else:
+        print("  None")
+
+    print("Detected suspicious activity:")
+    alerts = report["alerts"]
+    if alerts:
+        for alert in alerts:
+            print(
+                "  {} from {}: {}".format(
+                    alert["alert_type"], alert["source_ip"], alert["description"]
+                )
+            )
+    else:
+        print("  None detected")
+
+================================================================================
+honeyport/storage.py
+================================================================================
+import json
+from pathlib import Path
+import threading
+from typing import Union
+
+from honeyport.config import EVENTS_FILE
+from honeyport.models import ConnectionEvent
+
+
+_write_lock = threading.Lock()
+
+
+def append_event(
+    event: ConnectionEvent,
+    file_path: Union[str, Path] = EVENTS_FILE,
+) -> None:
+    path = Path(file_path)
+    with _write_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as event_file:
+            event_file.write(json.dumps(event.to_dict(), sort_keys=True) + "\n")
+
+================================================================================
+README.md
+================================================================================
+# HoneyPort
+
+HoneyPort is a small, educational TCP honeypot simulation. It listens for local connection attempts on three decoy ports, records connection metadata, looks for simple suspicious patterns, and writes a session report.
+
+This is a local learning tool, not a production intrusion detection system. Its listeners bind only to `127.0.0.1` and are not intended to be exposed to a network.
+
+## What is a honeypot?
+
+A honeypot is a decoy system that can help observe connection attempts. HoneyPort simulates that idea with local TCP sockets: it accepts a connection, records where it came from and which decoy port it reached, then closes the connection. It does not implement the real SSH, web, or database protocols.
+
+## How HoneyPort works
+
+- Three Python socket listeners run concurrently on `127.0.0.1`.
+- Each accepted connection produces a UTC-timestamped event in `data/events.jsonl`.
+- The current run's events are analyzed independently from older log records.
+- Heuristics flag three distinct monitored ports or five total connections from one source within 60 seconds.
+- On shutdown, a terminal report is printed and saved to `reports/latest_report.json`.
+
+The alerts are indicators only. They do not identify a confirmed attacker and may produce false positives.
+
+## Technology
+
+- Python 3
+- Python standard library only: `socket`, `threading`, `json`, `dataclasses`, and `unittest`
+
+## Project structure
+
+```text
+HoneyPort/
+├── honeyport/
+│   ├── __init__.py
+│   ├── __main__.py
+│   ├── analyzer.py
+│   ├── config.py
+│   ├── listener.py
+│   ├── models.py
+│   ├── reporter.py
+│   └── storage.py
+├── scripts/
+│   └── simulate_traffic.py
+├── tests/
+│   ├── test_analyzer.py
+│   └── test_storage.py
+├── data/
+└── reports/
+```
+
+## Requirements
+
+Install Python 3.8 or newer. No third-party packages are required. Run commands from the project root.
+
+## Start HoneyPort
+
+```text
+python -m honeyport
+```
+
+Default decoys are configured in `honeyport/config.py`:
+
+| Port | Simulated label |
+| --- | --- |
+| 2222 | SSH-like decoy |
+| 8080 | Web-like decoy |
+| 3306 | Database-like decoy |
+
+Press `Ctrl+C` to stop the listeners and create the final report. If a port is already in use, HoneyPort prints which port could not be opened.
+
+## Simulate local connections
+
+Open another terminal while HoneyPort is running, from the project root:
+
+```text
+python scripts/simulate_traffic.py
+```
+
+The script makes five connections only to `127.0.0.1`, covering all three decoy ports and the repeated-connection threshold. It reports connection failures, such as when HoneyPort is not running.
+
+## Run tests
+
+```text
+python -m unittest discover -s tests -v
+```
+
+The tests use deterministic event timestamps and temporary storage; they do not require live listeners or write to the project data directory.
+
+## Example terminal output
+
+```text
+HoneyPort - Local Educational Honeypot
+Listening only on 127.0.0.1
+Decoy services:
+  2222: SSH-like decoy
+  8080: Web-like decoy
+  3306: Database-like decoy
+All listeners are running. Press Ctrl+C to stop.
+[2025-01-01T12:00:00+00:00] 127.0.0.1:50123 connected to 2222 (SSH-like decoy)
+```
+
+## Example security report
+
+```json
+{
+  "alerts": [
+    {
+      "alert_type": "MULTIPLE_PORT_ACCESS",
+      "description": "The same source accessed multiple decoy services within a short period. This may resemble port-scanning behaviour.",
+      "source_ip": "127.0.0.1"
+    },
+    {
+      "alert_type": "REPEATED_CONNECTIONS",
+      "description": "The same source generated repeated connection attempts within a short period.",
+      "source_ip": "127.0.0.1"
+    }
+  ],
+  "connections_by_destination_port": {
+    "2222": 2,
+    "8080": 2,
+    "3306": 1
+  },
+  "connections_by_service": {
+    "Database-like decoy": 1,
+    "SSH-like decoy": 2,
+    "Web-like decoy": 2
+  },
+  "generated_at": "2025-01-01T12:00:00+00:00",
+  "status": "WARNING",
+  "total_connections": 5,
+  "unique_source_ips": 1
+}
+```
+
+## Limitations and safety
+
+- HoneyPort is an educational local simulation, not a production security product.
+- It binds exclusively to `127.0.0.1`; do not change it to a public or LAN interface.
+- It records connection metadata only. It does not read client payloads, collect credentials, or execute received data.
+- The decoy labels do not indicate real SSH, HTTP, or MySQL protocol support.
+- Detection uses simple time-window heuristics and may miss activity or raise false positives.
+- Runtime logs and reports are generated locally and excluded from version control.
+
+================================================================================
+reports/.gitkeep
+================================================================================
+
+
+================================================================================
+scripts/simulate_traffic.py
+================================================================================
+import socket
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+
+from honeyport.config import DECOY_SERVICES, HOST  # noqa: E402
+
+
+def main() -> int:
+    ports = list(DECOY_SERVICES)
+    connection_sequence = [ports[0], ports[1], ports[2], ports[0], ports[1]]
+    failures = 0
+
+    for attempt, port in enumerate(connection_sequence, start=1):
+        service_name = DECOY_SERVICES[port]
+        print(
+            "Simulation {}: connecting to {}:{} ({})".format(
+                attempt, HOST, port, service_name
+            ),
+            flush=True,
+        )
+        try:
+            with socket.create_connection((HOST, port), timeout=2):
+                pass
+        except OSError as error:
+            failures += 1
+            print("  Connection failed: {}".format(error))
+
+    if failures:
+        print(
+            "Simulation finished with {} failed connection(s). "
+            "Make sure HoneyPort is running.".format(failures),
+            file=sys.stderr,
+        )
+        return 1
+
+    print("Simulation complete. Both detection thresholds should be met.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+
+================================================================================
+tests/test_analyzer.py
+================================================================================
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from honeyport.analyzer import analyze_events
+from honeyport.models import ConnectionEvent
+
+
+BASE_TIME = datetime(2025, 1, 1, 12, 0, tzinfo=timezone.utc)
+
+
+def make_event(
+    source_ip: str,
+    destination_port: int,
+    seconds_after_base: int = 0,
+) -> ConnectionEvent:
+    return ConnectionEvent(
+        source_ip=source_ip,
+        source_port=40000 + seconds_after_base,
+        destination_port=destination_port,
+        service_name="test decoy",
+        timestamp=(BASE_TIME + timedelta(seconds=seconds_after_base)).isoformat(),
+    )
+
+
+class AnalyzerTests(unittest.TestCase):
+    def test_empty_event_list_returns_no_data(self) -> None:
+        result = analyze_events([])
+
+        self.assertEqual(result.status, "NO DATA")
+        self.assertEqual(result.alerts, [])
+
+    def test_normal_activity_does_not_generate_alerts(self) -> None:
+        result = analyze_events(
+            [make_event("127.0.0.1", 2222), make_event("127.0.0.1", 2222, 10)]
+        )
+
+        self.assertEqual(result.status, "NORMAL")
+        self.assertEqual(result.alerts, [])
+
+    def test_three_distinct_ports_trigger_multiple_port_alert(self) -> None:
+        result = analyze_events(
+            [
+                make_event("127.0.0.1", 2222),
+                make_event("127.0.0.1", 8080, 10),
+                make_event("127.0.0.1", 3306, 20),
+            ]
+        )
+
+        self.assertEqual(
+            [alert.alert_type for alert in result.alerts], ["MULTIPLE_PORT_ACCESS"]
+        )
+
+    def test_five_connections_trigger_repeated_connections_alert(self) -> None:
+        events = [make_event("127.0.0.1", 2222, second) for second in range(5)]
+
+        result = analyze_events(events)
+
+        self.assertIn(
+            "REPEATED_CONNECTIONS", [alert.alert_type for alert in result.alerts]
+        )
+
+    def test_events_outside_window_do_not_trigger_alerts(self) -> None:
+        events = [
+            make_event("127.0.0.1", 2222, 0),
+            make_event("127.0.0.1", 8080, 61),
+            make_event("127.0.0.1", 3306, 122),
+            make_event("127.0.0.1", 2222, 183),
+            make_event("127.0.0.1", 8080, 244),
+        ]
+
+        result = analyze_events(events)
+
+        self.assertEqual(result.status, "NORMAL")
+        self.assertEqual(result.alerts, [])
+
+    def test_sources_are_analyzed_independently(self) -> None:
+        events = [
+            make_event("192.0.2.10", 2222),
+            make_event("192.0.2.10", 8080, 1),
+            make_event("192.0.2.10", 3306, 2),
+            make_event("192.0.2.11", 2222),
+            make_event("192.0.2.11", 2222, 1),
+        ]
+
+        result = analyze_events(events)
+
+        self.assertEqual(
+            [(alert.alert_type, alert.source_ip) for alert in result.alerts],
+            [("MULTIPLE_PORT_ACCESS", "192.0.2.10")],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+================================================================================
+tests/test_storage.py
+================================================================================
+import json
+import tempfile
+import unittest
+from datetime import datetime
+from pathlib import Path
+
+from honeyport.models import ConnectionEvent
+from honeyport.storage import append_event
+
+
+class StorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp_directory = tempfile.TemporaryDirectory()
+        self.event_path = Path(self.temp_directory.name) / "nested" / "events.jsonl"
+        self.event = ConnectionEvent(
+            source_ip="127.0.0.1",
+            source_port=45678,
+            destination_port=2222,
+            service_name="SSH-like decoy",
+            timestamp="2025-01-01T12:00:00+00:00",
+        )
+
+    def tearDown(self) -> None:
+        self.temp_directory.cleanup()
+
+    def test_event_is_converted_to_json(self) -> None:
+        self.assertEqual(
+            self.event.to_dict(),
+            {
+                "source_ip": "127.0.0.1",
+                "source_port": 45678,
+                "destination_port": 2222,
+                "service_name": "SSH-like decoy",
+                "timestamp": "2025-01-01T12:00:00+00:00",
+            },
+        )
+
+    def test_default_event_timestamp_is_timezone_aware_utc(self) -> None:
+        event = ConnectionEvent(
+            source_ip="127.0.0.1",
+            source_port=45678,
+            destination_port=2222,
+            service_name="SSH-like decoy",
+        )
+
+        self.assertEqual(
+            datetime.fromisoformat(event.timestamp).utcoffset().total_seconds(), 0
+        )
+
+    def test_events_are_appended_as_readable_json_lines(self) -> None:
+        append_event(self.event, self.event_path)
+        append_event(self.event, self.event_path)
+
+        lines = self.event_path.read_text(encoding="utf-8").splitlines()
+        records = [json.loads(line) for line in lines]
+
+        self.assertEqual(len(lines), 2)
+        self.assertEqual(records, [self.event.to_dict(), self.event.to_dict()])
+
+
+if __name__ == "__main__":
+    unittest.main()
